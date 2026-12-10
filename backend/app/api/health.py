@@ -1,14 +1,13 @@
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, HTTPException
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.session import get_session
+from app.db.session import SessionDep
 
 router = APIRouter(tags=["health"])
 
 
 @router.get("/health")
-async def health(session: AsyncSession = Depends(get_session)) -> dict[str, str]:
+async def health(session: SessionDep) -> dict[str, str]:
     try:
         await session.execute(text("SELECT 1"))
     except Exception as exc:
