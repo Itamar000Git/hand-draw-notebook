@@ -1,0 +1,36 @@
+.camera-view {
+  position: relative;
+  width: 640px;
+  height: 480px;
+  margin-block: 1rem;
+  direction: ltr; /* the camera/canvas never flips in RTL */
+  background: #000;
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.camera-view video,
+.camera-view canvas {
+  position: absolute;
+  inset: 0;
+  transform: scaleX(-1); /* mirror, like a selfie camera */
+}
+
+.camera-stats {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  padding: 4px 8px;
+  border-radius: 4px;
+  background: #0008;
+  color: #fff;
+  font: 13px monospace;
+}
+
+.camera-status {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  color: #fff;
+}
