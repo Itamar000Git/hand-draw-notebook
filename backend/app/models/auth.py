@@ -31,5 +31,6 @@ class EmailLoginToken(IdMixin, CreatedAtMixin, Base):
 
     email: Mapped[str] = mapped_column(String(254))
     token_hash: Mapped[bytes] = mapped_column(LargeBinary(32), unique=True)
+    return_to: Mapped[str] = mapped_column(String(500), server_default="/")
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
