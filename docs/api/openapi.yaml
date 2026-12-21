@@ -1,0 +1,1117 @@
+openapi: 3.1.0
+info:
+  title: Hand Draw Notebook API
+  version: 0.2.0
+  summary: Contract between the frontend and the backend (HDN-26)
+  description: |
+    ## Conventions
+
+    * All paths start with `/api/v1`, except `/health`.
+    * Field names are `snake_case`. IDs are UUID strings. Times are ISO 8601 in UTC.
+    * Every error under `/api/v1` has the same shape (`Error`). The frontend translates by `error.code`,
+      never by `error.message`. FastAPI's default 422 body must be converted to this shape.
+    * Lists return `items`, `total`, `limit` and `offset`.
+    * A resource that belongs to another user returns `404`, not `403`.
+
+    ## Session
+
+    Signing in sets the `hdn_session` cookie (`HttpOnly`, `Secure`, `SameSite=Lax`). The frontend sends
+    requests with `credentials: "include"`. The server checks the `Origin` header on every request that
+    changes data and returns `403 origin_not_allowed` if it is not the frontend.
+
+    ## Same site in production
+
+    The cookie is `SameSite=Lax`, so the browser sends it only when the frontend and the API are on the
+    same site. In production the frontend host forwards `/api/*` and `/health` to the backend (a Vercel
+    rewrite), so the browser sees one address and the API is called with relative paths, for example
+    `fetch("/api/v1/auth/me")`. The Google redirect URL is therefore on the frontend's domain:
+    `https://<frontend>/api/v1/auth/google/callback`.
+
+    In local development the frontend uses `VITE_API_URL=http://localhost:8000`. `localhost:5173` and
+    `localhost:8000` count as the same site, so the cookie works there too.
+
+    ## Storage quota
+
+    Each user can store up to 500 MB (a server setting). `GET /auth/me` shows the usage. Saving more
+    returns `403 quota_exceeded`.
+
+    ## Files
+
+    Files go straight from the browser to S3 with a temporary signed URL. Every `*_url` field that points
+    to a private file is also temporary: do not store it, read the resource again to get a new one.
+
+servers:
+  - url: http://localhost:8000
+    description: Local development
+
+tags:
+  - name: auth
+    description: Google sign-in and email link sign-in. The first sign-in creates the account.
+  - name: folders
+    description: One level of folders. A folder cannot contain another folder.
+  - name: drawings
+    description: Saved drawings of the signed-in user.
+  - name: templates
+    description: Built-in pages. Open to guests. Outline only, finalize before Sprint 5.
+  - name: conversions
+    description: Turn a photo into a coloring page. Open to guests. 3 per day for everyone. Outline only, finalize before Sprint 5.
+  - name: system
+    description: Health check.
+
+security:
+  - sessionCookie: []
+
+paths:
+  /health:
+    get:
+      tags: [system]
+      operationId: getHealth
+      summary: Check that the API and the database are up
+      description: Already implemented in HDN-1.
+      security: []
+      responses:
+        '200':
+          description: Everything is up
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, database]
+                properties:
+                  status: { type: string }
+                  database: { type: string }
+              example: { status: ok, database: ok }
+        '503':
+          description: The database is unavailable
+
+  # ---------------------------------------------------------------- auth
+  /api/v1/auth/google/start:
+    get:
+      tags: [auth]
+      operationId: startGoogleSignIn
+      summary: Start Google sign-in
+      description: Open with a full page navigation, not with `fetch`.
+      security: []
+      parameters:
+        - name: return_to
+          in: query
+          description: Frontend path to open after sign-in. Must start with a single `/`.
+          schema: { type: string, default: /, pattern: '^/(?!/)' }
+      responses:
+        '302':
+          description: Redirect to Google
+          headers:
+            Location: { schema: { type: string, format: uri } }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /api/v1/auth/google/callback:
+    get:
+      tags: [auth]
+      operationId: finishGoogleSignIn
+      summary: Google returns here
+      description: |
+        Called by Google, not by the frontend. On success sets the session cookie and redirects to
+        `return_to`. On failure redirects to the frontend with `?auth_error=<code>`:
+        `google_cancelled`, `google_failed` or `email_not_verified`.
+
+        If an account with the same email exists, it is used, but only when Google reports the email
+        as verified.
+      security: []
+      parameters:
+        - { name: state, in: query, required: true, schema: { type: string } }
+        - { name: code, in: query, schema: { type: string } }
+        - { name: error, in: query, schema: { type: string } }
+      responses:
+        '302':
+          description: Redirect to the frontend
+          headers:
+            Location: { schema: { type: string, format: uri } }
+            Set-Cookie: { schema: { type: string } }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /api/v1/auth/email/request-link:
+    post:
+      tags: [auth]
+      operationId: requestEmailLink
+      summary: Send a sign-in link by email
+      description: |
+        The answer is always the same, so it does not reveal whether the email is registered.
+        The link opens a frontend page, is valid for 15 minutes and works once.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties:
+                email: { type: string, format: email, maxLength: 254 }
+                language:
+                  $ref: '#/components/schemas/Language'
+                return_to:
+                  type: string
+                  default: /
+                  pattern: '^/(?!/)'
+                  description: Frontend path to open after sign-in. Same rules as for Google.
+            example: { email: dana@example.com, language: he, return_to: /draw }
+      responses:
+        '202':
+          description: If the address is valid, an email is on its way
+        '403': { $ref: '#/components/responses/OriginNotAllowed' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+
+  /api/v1/auth/email/verify:
+    post:
+      tags: [auth]
+      operationId: verifyEmailLink
+      summary: Sign in with the token from the link
+      description: |
+        Called by the page that the link opens. It is a `POST` so that mail scanners that open links do
+        not use the token up.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token]
+              properties:
+                token: { type: string, maxLength: 200 }
+            example: { token: example-token-from-the-link }
+      responses:
+        '200':
+          description: Signed in. Open `return_to` next.
+          headers:
+            Set-Cookie: { schema: { type: string } }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [user, return_to]
+                properties:
+                  user: { $ref: '#/components/schemas/User' }
+                  return_to: { type: string, description: The path sent with `request-link`. }
+              example:
+                user:
+                  id: 7c9e6679-7425-40de-944b-e07fc1f90ae7
+                  email: dana@example.com
+                  display_name: null
+                  created_at: '2026-12-20T19:50:00Z'
+                  storage: { used_bytes: 0, limit_bytes: 524288000 }
+                return_to: /draw
+        '400':
+          description: The link is wrong, expired or already used
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: { error: { code: link_invalid_or_expired, message: The link is no longer valid } }
+        '403': { $ref: '#/components/responses/OriginNotAllowed' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+
+  /api/v1/auth/me:
+    get:
+      tags: [auth]
+      operationId: getCurrentUser
+      summary: Get the signed-in user
+      description: The frontend calls this on load. `401` means guest mode.
+      responses:
+        '200':
+          description: The signed-in user
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/User' }
+        '401': { $ref: '#/components/responses/NotSignedIn' }
+
+  /api/v1/auth/logout:
+    post:
+      tags: [auth]
+      operationId: logout
+      summary: Sign out
+      description: Deletes the session on the server and clears the cookie.
+      responses:
+        '204': { description: Signed out }
+        '401': { $ref: '#/components/responses/NotSignedIn' }
+        '403': { $ref: '#/components/responses/OriginNotAllowed' }
+
+  # ---------------------------------------------------------------- folders
+  /api/v1/folders:
+    get:
+      tags: [folders]
+      operationId: listFolders
+      summary: List folders, newest first
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Offset'
+      responses:
+        '200':
+          description: One page of folders
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Page'
+                  - type: object
+                    required: [items]
+                    properties:
+                      items:
+                        type: array
+                        items: { $ref: '#/components/schemas/Folder' }
+        '401': { $ref: '#/components/responses/NotSignedIn' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+    post:
+      tags: [folders]
+      operationId: createFolder
+      summary: Create a folder
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/FolderInput' }
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Folder' }
+        '401': { $ref: '#/components/responses/NotSignedIn' }
+        '403': { $ref: '#/components/responses/OriginNotAllowed' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /api/v1/folders/{folder_id}:
+    parameters:
+      - $ref: '#/components/parameters/FolderId'
+    patch:
+      tags: [folders]
+      operationId: renameFolder
+      summary: Rename a folder
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/FolderInput' }
+      responses:
+        '200':
+          description: Renamed
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Folder' }
+        '401': { $ref: '#/components/responses/NotSignedIn' }
+        '403': { $ref: '#/components/responses/OriginNotAllowed' }
+        '404': { $ref: '#/components/responses/FolderNotFound' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+    delete:
+      tags: [folders]
+      operationId: deleteFolder
+      summary: Delete a folder and keep its drawings
+      description: The drawings stay in the gallery, with `folder_id` set to `null`.
+      responses:
+        '204': { description: Deleted }
+        '401': { $ref: '#/components/responses/NotSignedIn' }
+        '403': { $ref: '#/components/responses/OriginNotAllowed' }
+        '404': { $ref: '#/components/responses/FolderNotFound' }
+
+  # ---------------------------------------------------------------- drawings
+  /api/v1/drawings:
+    get:
+      tags: [drawings]
+      operationId: listDrawings
+      summary: List, search and sort drawings
+      description: Newest first by default. The strokes are not included, only `GET /drawings/{id}` returns them.
+      parameters:
+        - name: search
+          in: query
+          description: Finds drawings whose name contains this text. Case-insensitive.
+          schema: { type: string, minLength: 1, maxLength: 100 }
+        - name: folder_id
+          in: query
+          description: Only drawings in this folder.
+          schema: { type: string, format: uuid }
+        - name: unfiled
+          in: query
+          description: Set to `true` for only drawings without a folder. Do not combine with `folder_id`.
+          schema: { type: boolean, default: false }
+        - name: sort
+          in: query
+          schema: { type: string, enum: [created_at, updated_at, name], default: created_at }
+        - name: order
+          in: query
+          schema: { type: string, enum: [asc, desc], default: desc }
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Offset'
+      responses:
+        '200':
+          description: One page of drawings
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Page'
+                  - type: object
+                    required: [items]
+                    properties:
+                      items:
+                        type: array
+                        items: { $ref: '#/components/schemas/DrawingSummary' }
+        '401': { $ref: '#/components/responses/NotSignedIn' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+    post:
+      tags: [drawings]
+      operationId: createDrawing
+      summary: Save a new drawing
+      description: |
+        The browser creates the `id`, so a retry after a network error does not create a duplicate:
+        sending an `id` that this user already has returns the existing drawing with `200` and changes
+        nothing.
+
+        Guest drawings are moved into an account with this same call, once per drawing that the user
+        chose to keep.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DrawingCreate' }
+      responses:
+        '200':
+          description: This drawing was already saved
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Drawing' }
+        '201':
+          description: Saved
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Drawing' }
+        '401': { $ref: '#/components/responses/NotSignedIn' }
+        '403': { $ref: '#/components/responses/ForbiddenOrQuota' }
+        '404':
+          description: The folder, template or conversion does not exist
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: { error: { code: folder_not_found, message: Folder not found } }
+        '409':
+          description: The `id` is not available. Create a new one and retry.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: { error: { code: id_conflict, message: This id cannot be used } }
+        '413': { $ref: '#/components/responses/TooLarge' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /api/v1/drawings/{drawing_id}:
+    parameters:
+      - $ref: '#/components/parameters/DrawingId'
+    get:
+      tags: [drawings]
+      operationId: getDrawing
+      summary: Open a drawing, including its strokes
+      responses:
+        '200':
+          description: The drawing
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Drawing' }
+        '401': { $ref: '#/components/responses/NotSignedIn' }
+        '404': { $ref: '#/components/responses/DrawingNotFound' }
+    patch:
+      tags: [drawings]
+      operationId: updateDrawing
+      summary: Rename, move or change a drawing
+      description: Send only the fields that change. Setting `folder_id` to `null` takes the drawing out of its folder.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              minProperties: 1
+              properties:
+                name: { $ref: '#/components/schemas/Name' }
+                folder_id: { type: [string, 'null'], format: uuid }
+                strokes: { $ref: '#/components/schemas/Strokes' }
+            example: { folder_id: 3f2b8c1e-5a4d-4e6f-9b7a-1c2d3e4f5a6b }
+      responses:
+        '200':
+          description: Updated
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Drawing' }
+        '401': { $ref: '#/components/responses/NotSignedIn' }
+        '403': { $ref: '#/components/responses/ForbiddenOrQuota' }
+        '404':
+          description: The drawing or the target folder does not exist
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              examples:
+                drawing:
+                  value: { error: { code: drawing_not_found, message: Drawing not found } }
+                folder:
+                  value: { error: { code: folder_not_found, message: Folder not found } }
+        '413': { $ref: '#/components/responses/TooLarge' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+    delete:
+      tags: [drawings]
+      operationId: deleteDrawing
+      summary: Delete a drawing and its images
+      responses:
+        '204': { description: Deleted }
+        '401': { $ref: '#/components/responses/NotSignedIn' }
+        '403': { $ref: '#/components/responses/OriginNotAllowed' }
+        '404': { $ref: '#/components/responses/DrawingNotFound' }
+
+  /api/v1/drawings/{drawing_id}/image/upload-url:
+    parameters:
+      - $ref: '#/components/parameters/DrawingId'
+    post:
+      tags: [drawings]
+      operationId: createDrawingUploadUrls
+      summary: Get upload URLs for the image and the thumbnail
+      description: |
+        Both files are PNG and are created in the browser. Leave `thumbnail_size_bytes` out to upload
+        only the full image.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [image_size_bytes]
+              properties:
+                image_size_bytes:
+                  type: integer
+                  minimum: 1
+                  maximum: 10485760
+                  description: At most 10 MB.
+                thumbnail_size_bytes:
+                  type: integer
+                  minimum: 1
+                  maximum: 1048576
+                  description: At most 1 MB. The thumbnail is 320 px wide.
+            example: { image_size_bytes: 204800, thumbnail_size_bytes: 20480 }
+      responses:
+        '200':
+          description: Where to upload
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [image, thumbnail]
+                properties:
+                  image: { $ref: '#/components/schemas/UploadTarget' }
+                  thumbnail:
+                    anyOf:
+                      - $ref: '#/components/schemas/UploadTarget'
+                      - type: 'null'
+        '401': { $ref: '#/components/responses/NotSignedIn' }
+        '403': { $ref: '#/components/responses/ForbiddenOrQuota' }
+        '404': { $ref: '#/components/responses/DrawingNotFound' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /api/v1/drawings/{drawing_id}/image/complete:
+    parameters:
+      - $ref: '#/components/parameters/DrawingId'
+    post:
+      tags: [drawings]
+      operationId: completeDrawingUpload
+      summary: Tell the server that the upload finished
+      description: The server checks that the files arrived and starts showing them.
+      responses:
+        '200':
+          description: The images are saved
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DrawingSummary' }
+        '401': { $ref: '#/components/responses/NotSignedIn' }
+        '403': { $ref: '#/components/responses/OriginNotAllowed' }
+        '404': { $ref: '#/components/responses/DrawingNotFound' }
+        '409': { $ref: '#/components/responses/UploadMissing' }
+
+  # ---------------------------------------------------------------- templates
+  /api/v1/templates:
+    get:
+      tags: [templates]
+      operationId: listTemplates
+      summary: List templates
+      security: []
+      parameters:
+        - name: type
+          in: query
+          description: Only templates of this type.
+          schema: { $ref: '#/components/schemas/TemplateType' }
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Offset'
+      responses:
+        '200':
+          description: One page of templates
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Page'
+                  - type: object
+                    required: [items]
+                    properties:
+                      items:
+                        type: array
+                        items: { $ref: '#/components/schemas/TemplateSummary' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /api/v1/templates/{template_id}:
+    parameters:
+      - name: template_id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [templates]
+      operationId: getTemplate
+      summary: Open a template
+      security: []
+      responses:
+        '200':
+          description: The template. The fields depend on `type`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Template' }
+              examples:
+                coloring:
+                  value:
+                    id: 11111111-1111-4111-8111-111111111111
+                    type: coloring
+                    title: { en: Elephant, he: פיל }
+                    thumbnail_url: https://files.example.com/templates/elephant-thumb.png
+                    svg_url: https://files.example.com/templates/elephant.svg
+                tracing:
+                  value:
+                    id: 22222222-2222-4222-8222-222222222222
+                    type: tracing
+                    title: { en: Waves, he: גלים }
+                    thumbnail_url: https://files.example.com/templates/waves-thumb.png
+                    svg_url: https://files.example.com/templates/waves.svg
+                connect_dots:
+                  value:
+                    id: 33333333-3333-4333-8333-333333333333
+                    type: connect_dots
+                    title: { en: Star, he: כוכב }
+                    thumbnail_url: https://files.example.com/templates/star-thumb.png
+                    width: 1000
+                    height: 1000
+                    points:
+                      - { x: 500, y: 100 }
+                      - { x: 735, y: 824 }
+                      - { x: 120, y: 376 }
+                      - { x: 880, y: 376 }
+                      - { x: 265, y: 824 }
+                    closed: true
+                    background_svg_url: null
+        '404':
+          description: No such template
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: { error: { code: template_not_found, message: Template not found } }
+
+  # ---------------------------------------------------------------- conversions
+  /api/v1/conversions:
+    post:
+      tags: [conversions]
+      operationId: createConversion
+      summary: Open a conversion and get an upload URL
+      description: |
+        Open to guests. The server sets an `hdn_guest` cookie for a guest, so that only the same browser
+        can read the result and so that the daily limit can be counted.
+      security: &optionalUser
+        - sessionCookie: []
+        - guestCookie: []
+        - {}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [content_type, size_bytes]
+              properties:
+                content_type: { type: string, enum: [image/jpeg, image/png, image/webp] }
+                size_bytes: { type: integer, minimum: 1, maximum: 10485760, description: At most 10 MB. }
+            example: { content_type: image/jpeg, size_bytes: 2400000 }
+      responses:
+        '201':
+          description: Upload the photo, then call `start`
+          headers:
+            Set-Cookie: { schema: { type: string } }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [conversion, upload]
+                properties:
+                  conversion: { $ref: '#/components/schemas/Conversion' }
+                  upload: { $ref: '#/components/schemas/UploadTarget' }
+        '403': { $ref: '#/components/responses/OriginNotAllowed' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+        '429': { $ref: '#/components/responses/ConversionLimit' }
+
+  /api/v1/conversions/{conversion_id}/start:
+    parameters:
+      - $ref: '#/components/parameters/ConversionId'
+    post:
+      tags: [conversions]
+      operationId: startConversion
+      summary: Start converting the uploaded photo
+      description: |
+        Guests and signed-in users can each start 3 conversions per day. The number is a server setting. A conversion that fails
+        because of a server fault does not count. Calling this again for a conversion that already
+        started changes nothing.
+      security: *optionalUser
+      responses:
+        '202':
+          description: Waiting in the queue
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Conversion' }
+        '403': { $ref: '#/components/responses/OriginNotAllowed' }
+        '404': { $ref: '#/components/responses/ConversionNotFound' }
+        '409': { $ref: '#/components/responses/UploadMissing' }
+        '429': { $ref: '#/components/responses/ConversionLimit' }
+
+  /api/v1/conversions/{conversion_id}:
+    parameters:
+      - $ref: '#/components/parameters/ConversionId'
+    get:
+      tags: [conversions]
+      operationId: getConversion
+      summary: Check whether the coloring page is ready
+      description: |
+        Call every 2 seconds until `status` is `done` or `failed`. The original photo is deleted as soon
+        as the conversion ends. The result is kept for 24 hours, or for as long as a saved drawing
+        uses it.
+      security: *optionalUser
+      responses:
+        '200':
+          description: Current state
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Conversion' }
+              example:
+                id: 44444444-4444-4444-8444-444444444444
+                status: done
+                result_url: https://files.example.com/conversions/44444444.svg?signature=example
+                error_code: null
+                created_at: '2026-12-20T20:00:00Z'
+                expires_at: '2026-12-21T20:00:00Z'
+        '404': { $ref: '#/components/responses/ConversionNotFound' }
+
+components:
+  securitySchemes:
+    sessionCookie:
+      type: apiKey
+      in: cookie
+      name: hdn_session
+    guestCookie:
+      type: apiKey
+      in: cookie
+      name: hdn_guest
+
+  parameters:
+    Limit:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+    Offset:
+      name: offset
+      in: query
+      schema: { type: integer, minimum: 0, default: 0 }
+    FolderId:
+      name: folder_id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    DrawingId:
+      name: drawing_id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    ConversionId:
+      name: conversion_id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code: { type: string, description: Stable code. The frontend translates by it. }
+            message: { type: string, description: English text for developers. }
+            fields:
+              type: array
+              description: Only for `validation_error`.
+              items:
+                type: object
+                required: [field, message]
+                properties:
+                  field: { type: string }
+                  message: { type: string }
+
+    Page:
+      type: object
+      required: [total, limit, offset]
+      properties:
+        total: { type: integer, examples: [1] }
+        limit: { type: integer, examples: [20] }
+        offset: { type: integer, examples: [0] }
+
+    Language:
+      type: string
+      enum: [en, he]
+      default: en
+
+    Name:
+      type: string
+      minLength: 1
+      maxLength: 100
+      description: Does not have to be unique.
+
+    LocalizedText:
+      type: object
+      required: [en, he]
+      properties:
+        en: { type: string }
+        he: { type: string }
+
+    User:
+      type: object
+      required: [id, email, display_name, created_at, storage]
+      properties:
+        id: { type: string, format: uuid }
+        email: { type: string, format: email }
+        display_name: { type: [string, 'null'], description: From Google. `null` after email sign-in. }
+        created_at: { type: string, format: date-time }
+        storage:
+          type: object
+          description: Images and strokes together.
+          required: [used_bytes, limit_bytes]
+          properties:
+            used_bytes: { type: integer, minimum: 0 }
+            limit_bytes: { type: integer, minimum: 0, description: 500 MB by default. }
+      example:
+        id: 7c9e6679-7425-40de-944b-e07fc1f90ae7
+        email: dana@example.com
+        display_name: Dana
+        created_at: '2026-12-20T19:50:00Z'
+        storage: { used_bytes: 15728640, limit_bytes: 524288000 }
+
+    FolderInput:
+      type: object
+      required: [name]
+      properties:
+        name: { $ref: '#/components/schemas/Name' }
+      example: { name: חיות }
+
+    Folder:
+      type: object
+      required: [id, name, drawing_count, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        name: { $ref: '#/components/schemas/Name' }
+        drawing_count: { type: integer, minimum: 0 }
+        created_at: { type: string, format: date-time }
+      example:
+        id: 3f2b8c1e-5a4d-4e6f-9b7a-1c2d3e4f5a6b
+        name: חיות
+        drawing_count: 1
+        created_at: '2026-12-20T19:50:00Z'
+
+    Strokes:
+      type: object
+      description: |
+        The lines of the drawing. The server stores `data` as it is and never reads it, so the frontend
+        can change the format and raise `format_version`. At most 5 MB.
+      required: [format_version, data]
+      properties:
+        format_version: { type: integer, minimum: 1 }
+        data: { type: object, additionalProperties: true }
+      example: { format_version: 1, data: { lines: [] } }
+
+    DrawingSource:
+      type: object
+      description: The page that the drawing was made on, if any.
+      required: [type, id]
+      properties:
+        type: { type: string, enum: [template, conversion] }
+        id: { type: string, format: uuid }
+
+    DrawingCreate:
+      type: object
+      required: [id, name, strokes]
+      properties:
+        id: { type: string, format: uuid, description: Created by the browser. }
+        name: { $ref: '#/components/schemas/Name' }
+        folder_id: { type: [string, 'null'], format: uuid, default: null }
+        strokes: { $ref: '#/components/schemas/Strokes' }
+        source:
+          anyOf:
+            - $ref: '#/components/schemas/DrawingSource'
+            - type: 'null'
+      example:
+        id: 5d0c2f8a-9b1e-4c3d-8f7a-6e5d4c3b2a10
+        name: חתול
+        folder_id: null
+        strokes: { format_version: 1, data: { lines: [] } }
+        source: null
+
+    DrawingSummary:
+      type: object
+      required: [id, name, folder_id, image_url, thumbnail_url, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        name: { $ref: '#/components/schemas/Name' }
+        folder_id: { type: [string, 'null'], format: uuid }
+        image_url: { type: [string, 'null'], format: uri, description: '`null` until an image is uploaded.' }
+        thumbnail_url:
+          type: [string, 'null']
+          format: uri
+          description: If `null`, show `image_url` instead.
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+      example:
+        id: 5d0c2f8a-9b1e-4c3d-8f7a-6e5d4c3b2a10
+        name: חתול
+        folder_id: 3f2b8c1e-5a4d-4e6f-9b7a-1c2d3e4f5a6b
+        image_url: https://files.example.com/drawings/5d0c2f8a.png?signature=example
+        thumbnail_url: https://files.example.com/drawings/5d0c2f8a-thumb.png?signature=example
+        created_at: '2026-12-20T19:55:00Z'
+        updated_at: '2026-12-20T20:10:00Z'
+
+    Drawing:
+      allOf:
+        - $ref: '#/components/schemas/DrawingSummary'
+        - type: object
+          required: [strokes, source, source_url]
+          properties:
+            strokes: { $ref: '#/components/schemas/Strokes' }
+            source:
+              anyOf:
+                - $ref: '#/components/schemas/DrawingSource'
+                - type: 'null'
+            source_url:
+              type: [string, 'null']
+              format: uri
+              description: |
+                The coloring page, when `source.type` is `conversion`. For a template, use
+                `GET /templates/{id}`.
+      example:
+        id: 5d0c2f8a-9b1e-4c3d-8f7a-6e5d4c3b2a10
+        name: חתול
+        folder_id: 3f2b8c1e-5a4d-4e6f-9b7a-1c2d3e4f5a6b
+        image_url: https://files.example.com/drawings/5d0c2f8a.png?signature=example
+        thumbnail_url: https://files.example.com/drawings/5d0c2f8a-thumb.png?signature=example
+        created_at: '2026-12-20T19:55:00Z'
+        updated_at: '2026-12-20T20:10:00Z'
+        strokes: { format_version: 1, data: { lines: [] } }
+        source: null
+        source_url: null
+
+    UploadTarget:
+      type: object
+      description: Send the file to `url` with `PUT` and exactly these headers, without cookies.
+      required: [url, headers, expires_at]
+      properties:
+        url: { type: string, format: uri }
+        headers:
+          type: object
+          additionalProperties: { type: string }
+        expires_at: { type: string, format: date-time }
+      example:
+        url: https://files.example.com/upload/example?signature=example
+        headers: { Content-Type: image/png }
+        expires_at: '2026-12-20T20:15:00Z'
+
+    TemplateType:
+      type: string
+      description: |
+        * `coloring` - a coloring page
+        * `tracing` - dashed lines to trace
+        * `connect_dots` - numbered dots to connect
+      enum: [coloring, tracing, connect_dots]
+
+    TemplateSummary:
+      type: object
+      required: [id, type, title, thumbnail_url]
+      properties:
+        id: { type: string, format: uuid }
+        type: { $ref: '#/components/schemas/TemplateType' }
+        title: { $ref: '#/components/schemas/LocalizedText' }
+        thumbnail_url: { type: string, format: uri }
+      example:
+        id: 33333333-3333-4333-8333-333333333333
+        type: connect_dots
+        title: { en: Star, he: כוכב }
+        thumbnail_url: https://files.example.com/templates/star-thumb.png
+
+    Template:
+      oneOf:
+        - $ref: '#/components/schemas/ColoringTemplate'
+        - $ref: '#/components/schemas/TracingTemplate'
+        - $ref: '#/components/schemas/ConnectDotsTemplate'
+      discriminator:
+        propertyName: type
+        mapping:
+          coloring: '#/components/schemas/ColoringTemplate'
+          tracing: '#/components/schemas/TracingTemplate'
+          connect_dots: '#/components/schemas/ConnectDotsTemplate'
+
+    ColoringTemplate:
+      type: object
+      required: [id, type, title, thumbnail_url, svg_url]
+      properties:
+        id: { type: string, format: uuid }
+        type: { type: string, const: coloring }
+        title: { $ref: '#/components/schemas/LocalizedText' }
+        thumbnail_url: { type: string, format: uri }
+        svg_url: { type: string, format: uri }
+
+    TracingTemplate:
+      type: object
+      required: [id, type, title, thumbnail_url, svg_url]
+      properties:
+        id: { type: string, format: uuid }
+        type: { type: string, const: tracing }
+        title: { $ref: '#/components/schemas/LocalizedText' }
+        thumbnail_url: { type: string, format: uri }
+        svg_url: { type: string, format: uri, description: The dashed lines are part of the SVG. }
+
+    ConnectDotsTemplate:
+      type: object
+      description: The app does not check whether the user connected the dots in order.
+      required: [id, type, title, thumbnail_url, width, height, points, closed, background_svg_url]
+      properties:
+        id: { type: string, format: uuid }
+        type: { type: string, const: connect_dots }
+        title: { $ref: '#/components/schemas/LocalizedText' }
+        thumbnail_url: { type: string, format: uri }
+        width: { type: integer, minimum: 1, description: Width of the area that `points` refer to. }
+        height: { type: integer, minimum: 1 }
+        points:
+          type: array
+          minItems: 2
+          description: In order. The first point is number 1.
+          items:
+            type: object
+            required: [x, y]
+            properties:
+              x: { type: number, minimum: 0 }
+              y: { type: number, minimum: 0 }
+        closed: { type: boolean, description: Whether the last point connects back to number 1. }
+        background_svg_url: { type: [string, 'null'], format: uri }
+
+    Conversion:
+      type: object
+      required: [id, status, result_url, error_code, created_at, expires_at]
+      properties:
+        id: { type: string, format: uuid }
+        status: { type: string, enum: [awaiting_upload, queued, processing, done, failed] }
+        result_url: { type: [string, 'null'], format: uri, description: The coloring page. Only when `done`. }
+        error_code:
+          type: [string, 'null']
+          description: Only when `failed`, for example `unreadable_image` or `internal_error`.
+        created_at: { type: string, format: date-time }
+        expires_at: { type: string, format: date-time }
+      example:
+        id: 44444444-4444-4444-8444-444444444444
+        status: queued
+        result_url: null
+        error_code: null
+        created_at: '2026-12-20T20:00:00Z'
+        expires_at: '2026-12-21T20:00:00Z'
+
+  responses:
+    NotSignedIn:
+      description: Not signed in, or the session ended
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { error: { code: not_signed_in, message: Sign in first } }
+    ForbiddenOrQuota:
+      description: The request did not come from the frontend, or the storage is full
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          examples:
+            origin:
+              value: { error: { code: origin_not_allowed, message: Origin not allowed } }
+            quota:
+              value: { error: { code: quota_exceeded, message: Storage is full } }
+    OriginNotAllowed:
+      description: The request did not come from the frontend
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { error: { code: origin_not_allowed, message: Origin not allowed } }
+    ValidationError:
+      description: A field is missing or wrong
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example:
+            error:
+              code: validation_error
+              message: The request is not valid
+              fields: [{ field: name, message: Must not be empty }]
+    RateLimited:
+      description: Too many requests
+      headers:
+        Retry-After: { description: Seconds to wait, schema: { type: integer } }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { error: { code: rate_limited, message: Too many requests } }
+    ConversionLimit:
+      description: The daily limit of 3 conversions was reached
+      headers:
+        Retry-After: { description: Seconds to wait, schema: { type: integer } }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { error: { code: conversion_limit_reached, message: Daily limit reached } }
+    TooLarge:
+      description: The strokes are larger than 5 MB
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { error: { code: strokes_too_large, message: The drawing is too large } }
+    UploadMissing:
+      description: The file has not been uploaded yet
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { error: { code: upload_missing, message: The file was not uploaded } }
+    FolderNotFound:
+      description: No such folder
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { error: { code: folder_not_found, message: Folder not found } }
+    DrawingNotFound:
+      description: No such drawing
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { error: { code: drawing_not_found, message: Drawing not found } }
+    ConversionNotFound:
+      description: No such conversion, or it expired
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { error: { code: conversion_not_found, message: Conversion not found } }
