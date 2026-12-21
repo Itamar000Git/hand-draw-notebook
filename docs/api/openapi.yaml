@@ -1,11 +1,8 @@
 openapi: 3.1.0
 info:
   title: Hand Draw Notebook API
-  version: 0.1.0
+  version: 0.2.0
   summary: Contract between the frontend and the backend (HDN-26)
-  license:
-    name: Proprietary
-    identifier: LicenseRef-Proprietary
   description: |
     ## Conventions
 
@@ -21,6 +18,22 @@ info:
     Signing in sets the `hdn_session` cookie (`HttpOnly`, `Secure`, `SameSite=Lax`). The frontend sends
     requests with `credentials: "include"`. The server checks the `Origin` header on every request that
     changes data and returns `403 origin_not_allowed` if it is not the frontend.
+
+    ## Same site in production
+
+    The cookie is `SameSite=Lax`, so the browser sends it only when the frontend and the API are on the
+    same site. In production the frontend host forwards `/api/*` and `/health` to the backend (a Vercel
+    rewrite), so the browser sees one address and the API is called with relative paths, for example
+    `fetch("/api/v1/auth/me")`. The Google redirect URL is therefore on the frontend's domain:
+    `https://<frontend>/api/v1/auth/google/callback`.
+
+    In local development the frontend uses `VITE_API_URL=http://localhost:8000`. `localhost:5173` and
+    `localhost:8000` count as the same site, so the cookie works there too.
+
+    ## Storage quota
+
+    Each user can store up to 500 MB (a server setting). `GET /auth/me` shows the usage. Saving more
+    returns `403 quota_exceeded`.
 
     ## Files
 
@@ -136,7 +149,12 @@ paths:
                 email: { type: string, format: email, maxLength: 254 }
                 language:
                   $ref: '#/components/schemas/Language'
-            example: { email: dana@example.com, language: he }
+                return_to:
+                  type: string
+                  default: /
+                  pattern: '^/(?!/)'
+                  description: Frontend path to open after sign-in. Same rules as for Google.
+            example: { email: dana@example.com, language: he, return_to: /draw }
       responses:
         '202':
           description: If the address is valid, an email is on its way
@@ -165,12 +183,25 @@ paths:
             example: { token: example-token-from-the-link }
       responses:
         '200':
-          description: Signed in
+          description: Signed in. Open `return_to` next.
           headers:
             Set-Cookie: { schema: { type: string } }
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/User' }
+              schema:
+                type: object
+                required: [user, return_to]
+                properties:
+                  user: { $ref: '#/components/schemas/User' }
+                  return_to: { type: string, description: The path sent with `request-link`. }
+              example:
+                user:
+                  id: 7c9e6679-7425-40de-944b-e07fc1f90ae7
+                  email: dana@example.com
+                  display_name: null
+                  created_at: '2026-12-20T19:50:00Z'
+                  storage: { used_bytes: 0, limit_bytes: 524288000 }
+                return_to: /draw
         '400':
           description: The link is wrong, expired or already used
           content:
@@ -355,7 +386,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Drawing' }
         '401': { $ref: '#/components/responses/NotSignedIn' }
-        '403': { $ref: '#/components/responses/OriginNotAllowed' }
+        '403': { $ref: '#/components/responses/ForbiddenOrQuota' }
         '404':
           description: The folder, template or conversion does not exist
           content:
@@ -410,8 +441,17 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Drawing' }
         '401': { $ref: '#/components/responses/NotSignedIn' }
-        '403': { $ref: '#/components/responses/OriginNotAllowed' }
-        '404': { $ref: '#/components/responses/DrawingNotFound' }
+        '403': { $ref: '#/components/responses/ForbiddenOrQuota' }
+        '404':
+          description: The drawing or the target folder does not exist
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              examples:
+                drawing:
+                  value: { error: { code: drawing_not_found, message: Drawing not found } }
+                folder:
+                  value: { error: { code: folder_not_found, message: Folder not found } }
         '413': { $ref: '#/components/responses/TooLarge' }
         '422': { $ref: '#/components/responses/ValidationError' }
     delete:
@@ -468,7 +508,7 @@ paths:
                       - $ref: '#/components/schemas/UploadTarget'
                       - type: 'null'
         '401': { $ref: '#/components/responses/NotSignedIn' }
-        '403': { $ref: '#/components/responses/OriginNotAllowed' }
+        '403': { $ref: '#/components/responses/ForbiddenOrQuota' }
         '404': { $ref: '#/components/responses/DrawingNotFound' }
         '422': { $ref: '#/components/responses/ValidationError' }
 
@@ -752,17 +792,25 @@ components:
 
     User:
       type: object
-      required: [id, email, display_name, created_at]
+      required: [id, email, display_name, created_at, storage]
       properties:
         id: { type: string, format: uuid }
         email: { type: string, format: email }
         display_name: { type: [string, 'null'], description: From Google. `null` after email sign-in. }
         created_at: { type: string, format: date-time }
+        storage:
+          type: object
+          description: Images and strokes together.
+          required: [used_bytes, limit_bytes]
+          properties:
+            used_bytes: { type: integer, minimum: 0 }
+            limit_bytes: { type: integer, minimum: 0, description: 500 MB by default. }
       example:
         id: 7c9e6679-7425-40de-944b-e07fc1f90ae7
         email: dana@example.com
         display_name: Dana
         created_at: '2026-12-20T19:50:00Z'
+        storage: { used_bytes: 15728640, limit_bytes: 524288000 }
 
     FolderInput:
       type: object
@@ -995,6 +1043,16 @@ components:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }
           example: { error: { code: not_signed_in, message: Sign in first } }
+    ForbiddenOrQuota:
+      description: The request did not come from the frontend, or the storage is full
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          examples:
+            origin:
+              value: { error: { code: origin_not_allowed, message: Origin not allowed } }
+            quota:
+              value: { error: { code: quota_exceeded, message: Storage is full } }
     OriginNotAllowed:
       description: The request did not come from the frontend
       content:
@@ -1046,7 +1104,7 @@ components:
           schema: { $ref: '#/components/schemas/Error' }
           example: { error: { code: folder_not_found, message: Folder not found } }
     DrawingNotFound:
-      description: No such drawing, or the target folder does not exist
+      description: No such drawing
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }
