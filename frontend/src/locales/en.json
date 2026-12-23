@@ -1,0 +1,9 @@
+{
+  "app": {
+    "title": "Hand Draw Notebook",
+    "tagline": "Draw with a real pen in front of your webcam."
+  },
+  "language": {
+    "switch": "עברית"
+  }
+}
