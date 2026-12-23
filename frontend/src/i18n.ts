@@ -5,10 +5,12 @@ import he from "./locales/he.json";
 
 const RTL_LANGUAGES = ["he"];
 const STORAGE_KEY = "lang";
+const SUPPORTED_LANGUAGES: readonly string[] = ["en", "he"];
 
 function getSavedLanguage(): string | null {
   try {
-    return localStorage.getItem(STORAGE_KEY);
+    const saved = localStorage.getItem(STORAGE_KEY);
+    return saved && SUPPORTED_LANGUAGES.includes(saved) ? saved : null;
   } catch {
     return null;
   }
@@ -26,10 +28,11 @@ i18n.use(initReactI18next).init({
   },
   lng: getSavedLanguage() ?? "en",
   fallbackLng: "en",
+  supportedLngs: [...SUPPORTED_LANGUAGES],
   interpolation: { escapeValue: false }, // React already escapes
 });
 
-applyDirection(i18n.language);
+applyDirection(i18n.resolvedLanguage ?? "en");
 
 i18n.on("languageChanged", (lng) => {
   applyDirection(lng);

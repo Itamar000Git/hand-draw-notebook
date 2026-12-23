@@ -3,13 +3,17 @@ import "./App.css";
 
 function App() {
   const { t, i18n } = useTranslation();
-  const nextLanguage = i18n.language === "he" ? "en" : "he";
+  const nextLanguage = i18n.resolvedLanguage === "he" ? "en" : "he";
 
   return (
     <main className="app">
       <header className="app-header">
         <h1>{t("app.title")}</h1>
-        <button onClick={() => i18n.changeLanguage(nextLanguage)}>
+        <button
+          type="button"
+          lang={nextLanguage}
+          onClick={() => i18n.changeLanguage(nextLanguage)}
+        >
           {t("language.switch")}
         </button>
       </header>
