@@ -1,5 +1,6 @@
 import { useTranslation } from "react-i18next";
 import "./App.css";
+import CameraView from "./components/CameraView";
 
 function App() {
   const { t, i18n } = useTranslation();
@@ -18,6 +19,7 @@ function App() {
         </button>
       </header>
       <p>{t("app.tagline")}</p>
+      <CameraView />
     </main>
   );
 }

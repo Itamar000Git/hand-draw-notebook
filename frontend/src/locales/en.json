@@ -5,5 +5,9 @@
   },
   "language": {
     "switch": "עברית"
+  },
+  "camera": {
+    "loading": "Starting camera…",
+    "error": "Can't access the camera. Check the browser permissions."
   }
 }
