@@ -34,3 +34,15 @@
   place-items: center;
   color: #fff;
 }
+
+.camera-grip {
+  position: absolute;
+  bottom: 8px;
+  left: 8px;
+  padding: 6px 10px;
+  border-radius: 4px;
+  background: #0008;
+  color: #fff;
+  font: 14px monospace;
+  white-space: pre;
+}

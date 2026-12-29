@@ -1,4 +1,4 @@
-import { FilesetResolver, HandLandmarker, type NormalizedLandmark } from "@mediapipe/tasks-vision";
+import { FilesetResolver, HandLandmarker, type Landmark, type NormalizedLandmark } from "@mediapipe/tasks-vision";
 
 // Must match the installed version (npm ls @mediapipe/tasks-vision)
 const MEDIAPIPE_VERSION = "1.4.0";
@@ -9,7 +9,8 @@ const MODEL_URL =
 export const INDEX_FINGER_TIP = 8;
 
 export type HandResult = {
-  landmarks: NormalizedLandmark[] | null;
+  landmarks: NormalizedLandmark[] | null; // 2D screen positions (for drawing)
+  worldLandmarks: Landmark[] | null;      // 3D positions in meters (for grip features)
   detectMs: number;
 };
 
@@ -36,6 +37,7 @@ export class HandTracker {
     const result = this.landmarker.detectForVideo(video, ts);
     return {
       landmarks: result.landmarks[0] ?? null,
+      worldLandmarks: result.worldLandmarks[0] ?? null,
       detectMs: performance.now() - t0,
     };
   }

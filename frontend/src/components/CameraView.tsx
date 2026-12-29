@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { DrawingUtils, HandLandmarker } from "@mediapipe/tasks-vision";
 import { HandTracker, INDEX_FINGER_TIP } from "../engine/handTracker";
+import { classifyGrip, computeGripFeatures, FingerOnPen, GripStabilizer } from "../engine/gripDetector";
 import "./CameraView.css";
 
 const WIDTH = 640;
@@ -14,6 +15,7 @@ export default function CameraView() {
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const statsRef = useRef<HTMLDivElement>(null);
+  const gripRef = useRef<HTMLDivElement>(null);
   const [status, setStatus] = useState<Status>("loading");
 
   useEffect(() => {
@@ -21,6 +23,8 @@ export default function CameraView() {
     let rafId = 0;
     let stream: MediaStream | null = null;
     const tracker = new HandTracker();
+    const finger = new FingerOnPen();
+    const gripStabilizer = new GripStabilizer();
 
     const ctx = canvasRef.current!.getContext("2d")!;
     const drawing = new DrawingUtils(ctx);
@@ -36,14 +40,34 @@ export default function CameraView() {
 
       if (video.currentTime !== lastVideoTime) {
         lastVideoTime = video.currentTime;
-        const { landmarks, detectMs } = tracker.detect(video, performance.now());
+        const { landmarks, worldLandmarks, detectMs } = tracker.detect(video, performance.now());
 
         ctx.clearRect(0, 0, WIDTH, HEIGHT);
         if (landmarks) {
           drawing.drawConnectors(landmarks, HandLandmarker.HAND_CONNECTIONS, { color: "#00d4ff", lineWidth: 3 });
           drawing.drawLandmarks(landmarks, { color: "#ffffff", radius: 3 });
           drawing.drawLandmarks([landmarks[INDEX_FINGER_TIP]], { color: "#ff3b6b", radius: 8 });
-        }
+
+          const f = computeGripFeatures(worldLandmarks ?? landmarks);
+          const rawGrip = classifyGrip(f);
+          const grip = gripStabilizer.update(rawGrip);
+          let fingerOn = false;
+          if (grip === "pen") fingerOn = finger.update(f);
+          else finger.reset();
+
+          if (gripRef.current) {
+            gripRef.current.textContent =
+              `grip: ${grip.toUpperCase()} (raw ${rawGrip})` +
+              (grip === "pen" ? `  finger: ${fingerOn ? "ON ✏️" : "OFF"}` : "") + `\n` +
+              `thumb↔index ${f.thumbIndex.toFixed(2)}\n` +
+              `ext I ${f.indexExt.toFixed(2)}  M ${f.middleExt.toFixed(2)}  ` +
+              `R ${f.ringExt.toFixed(2)}  P ${f.pinkyExt.toFixed(2)}`;
+          }
+        } else {
+            finger.reset();
+            gripStabilizer.reset();
+            if (gripRef.current) gripRef.current.textContent = "grip: NONE";
+          }
 
         frames++;
         const now = performance.now();
@@ -105,6 +129,7 @@ export default function CameraView() {
       <video ref={videoRef} width={WIDTH} height={HEIGHT} playsInline muted />
       <canvas ref={canvasRef} width={WIDTH} height={HEIGHT} />
       <div ref={statsRef} className="camera-stats" />
+      <div ref={gripRef} className="camera-grip" />
       {status !== "running" && (
         <div className="camera-status">
           {t(status === "loading" ? "camera.loading" : "camera.error")}
